@@ -1,0 +1,1504 @@
+openapi: 3.0.3
+info:
+  title: Bus Ticket Booking API
+  version: 0.3.0-stage5a
+  description: |
+    Stage 5A contract aligned with approved decisions D-01 through D-17.
+    Source of truth: `AGENTS.md`, `docs/requirements.md`,
+    `docs/domain-and-rules.md`, and `docs/decision-log.md`.
+
+    One booking = one ticket = one seat. Amounts are positive integers in whole
+    BDT taka; `currency` is a server-owned constant of `BDT` in responses and is
+    never accepted from clients. There are no poisha fractions, conversion, or
+    multiple currencies.
+
+    Seat holds last 10 minutes and expire at or after the server-set deadline.
+    Payment confirmation is simulated and server-controlled; no client-supplied
+    status, amount, currency, or paid flag is accepted. A confirmation email is
+    sent through Resend only after the first successful booking confirmation.
+
+    Only scheduled future trips with active operators are bookable. Trips owned
+    by deactivated operators are not bookable. Route/station active flags affect
+    only future route/trip selection; existing trips and tickets remain valid.
+
+    Cancellation, refunds, waitlists, overbooking, guest checkout, third-party
+    passenger names, real payment gateway integration, admin trip
+    create/edit, and operator bus CRUD are out of scope.
+servers:
+  - url: /api/v1
+    description: Same-origin Express API hosted on Vercel
+  - url: http://localhost:4000/api/v1
+    description: Local Express API (Next.js rewrites /api/* to this base)
+security:
+  - cookieAuth: []
+tags:
+  - name: Auth
+  - name: Public
+  - name: Passenger
+  - name: Operator
+  - name: Admin
+  - name: System
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      security: []
+      operationId: registerPassenger
+      summary: Register a passenger account
+      description: Self-registration always creates the passenger role. Roles are never accepted from the client.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Passenger created; session cookie set
+          headers:
+            Set-Cookie:
+              description: httpOnly session cookie issued by Express
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthUserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      operationId: login
+      summary: Start a session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Session started; session cookie set
+          headers:
+            Set-Cookie:
+              description: httpOnly session cookie issued by Express
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthUserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: End the current session
+      responses:
+        '204':
+          description: Session ended
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Get the authenticated user
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthUserResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /stations:
+    get:
+      tags: [Public]
+      security: []
+      operationId: listStations
+      summary: List stations for search/reference
+      parameters:
+        - name: activeOnly
+          in: query
+          required: false
+          description: Defaults to true; pass false to include inactive stations for admin management or reference display.
+          schema:
+            type: boolean
+            default: true
+      responses:
+        '200':
+          description: Stations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Station'
+
+  /routes:
+    get:
+      tags: [Public]
+      security: []
+      operationId: listRoutes
+      summary: List routes with ordered station IDs
+      responses:
+        '200':
+          description: Routes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Route'
+
+  /buses:
+    get:
+      tags: [Operator, Admin]
+      operationId: listBuses
+      summary: List buses visible to the caller
+      description: Operators see only buses assigned to their operator profile; admins see all buses. This read-only view lets operators select their own buses when creating trips.
+      responses:
+        '200':
+          description: Buses visible to the caller
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Bus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /trips:
+    get:
+      tags: [Public, Operator, Admin]
+      security:
+        - {}
+        - cookieAuth: []
+      operationId: searchTrips
+      summary: Search bookable trips or list role-scoped trips
+      description: |
+        Anonymous callers and passengers must supply both `originStationId` and
+        `destinationStationId`; the response is the public bookable search of
+        scheduled future trips owned by active operators. Inactive route/station
+        flags on an existing trip do not remove it from search.
+
+        Authenticated Operators may omit both filters and receive only their own
+        trips, including departed and completed trips. Authenticated Admins may
+        omit both filters and receive all trips, including trips owned by
+        inactive operators. The caller's role comes from the session; no
+        client-supplied owner or role field is accepted.
+      parameters:
+        - name: originStationId
+          in: query
+          required: false
+          description: Required for the public search mode; omitted for role-scoped Operator/Admin listing.
+          schema:
+            type: string
+        - name: destinationStationId
+          in: query
+          required: false
+          description: Required for the public search mode; omitted for role-scoped Operator/Admin listing.
+          schema:
+            type: string
+        - name: date
+          in: query
+          required: false
+          description: Travel date (YYYY-MM-DD). When omitted, future scheduled trips are returned in public search mode.
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Matching trips or role-scoped trip list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TripSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Operator]
+      operationId: createTrip
+      summary: Create a scheduled trip for the authenticated operator
+      description: Caller must have an active operator profile. Admins do not create trips. Bus and route are fixed at creation and are not reassigned by this API.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTripRequest'
+      responses:
+        '201':
+          description: Trip created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /trips/{tripId}:
+    parameters:
+      - $ref: '#/components/parameters/TripId'
+    get:
+      tags: [Public]
+      security: []
+      operationId: getTrip
+      summary: Get trip detail with current seat states
+      description: Lazy expiration is applied before seat states are returned. Seat states use `available`, `held`, or `ticketed`. A trip owned by an inactive operator may be readable for existing references but is not bookable; booking creation rechecks operator status.
+      responses:
+        '200':
+          description: Trip detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripDetail'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Operator]
+      operationId: updateTrip
+      summary: Update limited fields of an owned trip
+      description: Caller must have an active operator profile. Only departure, arrival, and price may be updated. Bus and route reassignment is not exposed; reassignment after tickets are issued is prohibited. Trip status is never client-supplied.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTripRequest'
+      responses:
+        '200':
+          description: Updated trip
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TripDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /bookings:
+    post:
+      tags: [Passenger]
+      operationId: createBooking
+      summary: Create a pending booking and hold one seat
+      description: |
+        The booking belongs to the authenticated account holder; no guest
+        checkout or third-party passenger name is accepted. The trip must be
+        scheduled, have a future departure, and be owned by an active operator;
+        otherwise `TRIP_NOT_BOOKABLE` is returned. Inactive route/station flags
+        on an existing trip do not block booking. Exactly one seat is claimed
+        for 10 minutes, with the deadline set by the server. The same passenger
+        may create multiple bookings/tickets for the same trip only by claiming
+        distinct seats. The idempotency record is created atomically with the
+        seat claim and booking insert; a retried Idempotency-Key returns the
+        original booking unchanged, including under concurrent retries.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingRequest'
+      responses:
+        '201':
+          description: Pending booking with one held seat
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/BookingConflict'
+    get:
+      tags: [Passenger, Operator, Admin]
+      operationId: listBookings
+      summary: List bookings scoped by role and ownership
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/BookingStatus'
+        - name: tripId
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Role-scoped bookings
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Booking'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /bookings/{reference}:
+    parameters:
+      - $ref: '#/components/parameters/BookingReference'
+    get:
+      tags: [Passenger, Operator, Admin]
+      operationId: getBooking
+      summary: Read one role-scoped booking
+      description: Lazy expiration is applied before the response when a pending hold has reached its deadline.
+      responses:
+        '200':
+          description: Booking
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /bookings/{reference}/payment/confirm:
+    parameters:
+      - $ref: '#/components/parameters/BookingReference'
+    post:
+      tags: [Passenger]
+      operationId: confirmBookingPayment
+      summary: Confirm payment through the server-controlled simulated flow
+      description: |
+        No request body is accepted. The server owns payment truth and rechecks
+        booking ownership, `pending_payment` status, and the 10-minute deadline
+        inside a transaction. Confirmation is accepted only when server time is
+        strictly before `holdExpiresAt`. At or after the deadline the hold is
+        expired, `HOLD_EXPIRED` is returned, and no new booking is created.
+        Confirmation is also rejected with `INVALID_TRANSITION` if the trip is
+        no longer scheduled or its departure has passed; the hold is not
+        released early and still expires only at `holdExpiresAt`.
+
+        On the first successful transition, exactly one ticket is issued and a
+        confirmation email is requested through Resend with bounded retries and
+        safe failure logging after commit and before the response is returned;
+        provider failure does not block the confirmed response. Repeating
+        confirmation of an already confirmed booking returns it unchanged without
+        issuing another ticket or resending the email.
+      responses:
+        '200':
+          description: Confirmed booking with one issued ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Booking'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PaymentConflict'
+
+  /admin/operators:
+    get:
+      tags: [Admin]
+      operationId: listOperators
+      summary: List operator profiles
+      description: Admin-only read used to select operator IDs for management and bus assignment.
+      responses:
+        '200':
+          description: Operator profiles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Operator'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Admin]
+      operationId: promoteOperator
+      summary: Promote an existing user to operator
+      description: The initial admin is created by a one-time environment-driven bootstrap, not by a public endpoint. Admin provisions operators here; roles are never accepted from client input.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PromoteOperatorRequest'
+      responses:
+        '201':
+          description: Operator profile created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operator'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /admin/operators/{operatorId}:
+    parameters:
+      - $ref: '#/components/parameters/OperatorId'
+    patch:
+      tags: [Admin]
+      operationId: updateOperator
+      summary: Update operator profile/active state
+      description: |
+        Admin-only. Changing `active` here atomically updates the linked user's
+        `active` state and invalidates that user's active sessions. Confirmed
+        booking and ticket records are preserved. Reactivation restores normal
+        authentication and trip management for the operator.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateOperatorRequest'
+      responses:
+        '200':
+          description: Updated operator
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operator'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/users:
+    get:
+      tags: [Admin]
+      operationId: listUsers
+      summary: List users
+      description: Admin-only read used to select an existing user for operator promotion and to manage account active state.
+      responses:
+        '200':
+          description: Users
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /admin/users/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    patch:
+      tags: [Admin]
+      operationId: updateUser
+      summary: Activate or deactivate a user
+      description: |
+        Deactivation blocks authentication and new actions and invalidates
+        active sessions. For an operator user, changing `active` here atomically
+        updates the linked operator profile's `active` state; the same linked
+        update applies when the operator profile endpoint is used. Confirmed
+        booking and ticket records are preserved and are not cancelled or
+        altered. Trips owned by a deactivated operator are not bookable; booking
+        creation returns `TRIP_NOT_BOOKABLE`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserRequest'
+      responses:
+        '200':
+          description: Updated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/stations:
+    post:
+      tags: [Admin]
+      operationId: createStation
+      summary: Create a station
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateStationRequest'
+      responses:
+        '201':
+          description: Station created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Station'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /admin/stations/{stationId}:
+    parameters:
+      - $ref: '#/components/parameters/StationId'
+    patch:
+      tags: [Admin]
+      operationId: updateStation
+      summary: Update a station
+      description: Station code, name, and city are identifying data and are frozen once the station is referenced by a trip. Only `active` may be changed after that point; identifying edits return `REFERENCE_IN_USE`. `active=false` prevents use in new routes/trips but does not invalidate existing trips or tickets.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStationRequest'
+      responses:
+        '200':
+          description: Updated station
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Station'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ReferenceInUse'
+
+  /admin/routes:
+    post:
+      tags: [Admin]
+      operationId: createRoute
+      summary: Create a route from an ordered station list
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRouteRequest'
+      responses:
+        '201':
+          description: Route created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Route'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /admin/routes/{routeId}:
+    parameters:
+      - $ref: '#/components/parameters/RouteId'
+    patch:
+      tags: [Admin]
+      operationId: updateRoute
+      summary: Update a route
+      description: Route name and station order are identifying data and are frozen once the route is referenced by a trip. Only `active` may be changed after that point; identifying edits return `REFERENCE_IN_USE`. `active=false` prevents use in new trips but does not invalidate existing trips or tickets.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRouteRequest'
+      responses:
+        '200':
+          description: Updated route
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Route'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ReferenceInUse'
+
+  /admin/buses:
+    post:
+      tags: [Admin]
+      operationId: createBus
+      summary: Create a bus and assign it to an operator
+      description: Admin-only. Seat labels must be unique and the bus may have at most 100 simple seats. Operators have no bus-create or bus-edit endpoint.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBusRequest'
+      responses:
+        '201':
+          description: Bus created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Bus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /internal/cron/expire-holds:
+    post:
+      tags: [System]
+      security: []
+      operationId: expireStaleHolds
+      summary: Run server-side expiry and completion derivation pass
+      description: |
+        Invoked by Vercel Schedules with `Authorization: Bearer <CRON_SECRET>`;
+        not a public or user-facing endpoint. It uses the same idempotent conditional rule as
+        lazy expiration: release only bookings still in `pending_payment` with
+        server time at or after `holdExpiresAt`. The same pass also idempotently
+        derives `confirmed` bookings to `completed` when server-side trip
+        completion has passed, setting `completedAt`; no client input sets either
+        status.
+      parameters:
+        - $ref: '#/components/parameters/CronSecret'
+      responses:
+        '200':
+          description: Expiry sweep completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CronExpiryResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: session
+      description: |
+        httpOnly session cookie issued by Express. State-changing requests must
+        also send the CSRF token in the X-CSRF-Token header.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated key scoped to the passenger; atomic handling returns the original booking on a concurrent retry.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    CronSecret:
+      name: Authorization
+      in: header
+      required: true
+      description: Vercel Schedules sends `Bearer <CRON_SECRET>`; used only by the protected schedule endpoint.
+      schema:
+        type: string
+        pattern: '^Bearer .+$'
+        example: 'Bearer <CRON_SECRET>'
+    TripId:
+      name: tripId
+      in: path
+      required: true
+      schema:
+        type: string
+    BookingReference:
+      name: reference
+      in: path
+      required: true
+      schema:
+        type: string
+    OperatorId:
+      name: operatorId
+      in: path
+      required: true
+      schema:
+        type: string
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema:
+        type: string
+    StationId:
+      name: stationId
+      in: path
+      required: true
+      schema:
+        type: string
+    RouteId:
+      name: routeId
+      in: path
+      required: true
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Validation failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Authentication required, session invalid, or cron secret invalid
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Role or ownership check failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found or not visible to this caller
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: State conflict or duplicate request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    SeatUnavailable:
+      description: The single selected seat was already claimed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: SEAT_UNAVAILABLE
+              message: The selected seat is no longer available.
+    TripNotBookable:
+      description: Trip is not currently bookable, including trips owned by a deactivated operator
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: TRIP_NOT_BOOKABLE
+              message: The trip is not bookable because it is not scheduled, has departed, or its operator is inactive.
+    HoldExpired:
+      description: Hold expired at or after the server deadline before trusted confirmation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: HOLD_EXPIRED
+              message: The seat hold expired before payment was confirmed.
+    InvalidTransition:
+      description: Requested booking transition is not allowed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: INVALID_TRANSITION
+              message: The requested booking transition is not allowed from its current state.
+    ReferenceInUse:
+      description: Identifying data cannot be changed after the resource is referenced by a trip
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: REFERENCE_IN_USE
+              message: Identifying data cannot be changed after this resource is referenced by a trip.
+    BookingConflict:
+      description: Booking could not be created
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            seatUnavailable:
+              value:
+                error:
+                  code: SEAT_UNAVAILABLE
+                  message: The selected seat is no longer available.
+            tripNotBookable:
+              value:
+                error:
+                  code: TRIP_NOT_BOOKABLE
+                  message: The trip is not bookable because it is not scheduled, has departed, or its operator is inactive.
+            idempotencyConflict:
+              value:
+                error:
+                  code: IDEMPOTENCY_CONFLICT
+                  message: The Idempotency-Key was already used for a different request.
+    PaymentConflict:
+      description: Payment confirmation could not be completed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            holdExpired:
+              value:
+                error:
+                  code: HOLD_EXPIRED
+                  message: The seat hold expired before payment was confirmed.
+            invalidTransition:
+              value:
+                error:
+                  code: INVALID_TRANSITION
+                  message: The booking is not in a state that can be confirmed.
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - VALIDATION_ERROR
+                - UNAUTHENTICATED
+                - FORBIDDEN
+                - NOT_FOUND
+                - CONFLICT
+                - SEAT_UNAVAILABLE
+                - TRIP_NOT_BOOKABLE
+                - HOLD_EXPIRED
+                - INVALID_TRANSITION
+                - REFERENCE_IN_USE
+                - IDEMPOTENCY_CONFLICT
+            message:
+              type: string
+            details:
+              type: object
+              nullable: true
+              additionalProperties: true
+
+    UserRole:
+      type: string
+      enum: [passenger, operator, admin]
+
+    User:
+      type: object
+      required: [id, email, role, displayName, active]
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          $ref: '#/components/schemas/UserRole'
+        displayName:
+          type: string
+        phone:
+          type: string
+          nullable: true
+        active:
+          type: boolean
+        operatorId:
+          type: string
+          nullable: true
+          description: Present for operator users only.
+
+    AuthUserResponse:
+      type: object
+      required: [user, csrfToken]
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        csrfToken:
+          type: string
+          description: Send as X-CSRF-Token on state-changing requests.
+
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, displayName]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        displayName:
+          type: string
+          minLength: 1
+        phone:
+          type: string
+
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+
+    Station:
+      type: object
+      required: [id, code, name, city, active]
+      properties:
+        id:
+          type: string
+        code:
+          type: string
+          description: Immutable after creation.
+        name:
+          type: string
+        city:
+          type: string
+        active:
+          type: boolean
+          description: Inactive stations cannot be selected for new routes/trips; existing trip references and tickets remain valid.
+
+    CreateStationRequest:
+      type: object
+      additionalProperties: false
+      required: [code, name, city]
+      properties:
+        code:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        city:
+          type: string
+          minLength: 1
+
+    UpdateStationRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Name and city are frozen once the station is referenced by a trip; `code` is never updatable. `active` may change and affects future route/trip selection only.
+      properties:
+        name:
+          type: string
+          minLength: 1
+        city:
+          type: string
+          minLength: 1
+        active:
+          type: boolean
+
+    Route:
+      type: object
+      required: [id, name, stationIds, active]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        stationIds:
+          type: array
+          minItems: 2
+          uniqueItems: true
+          items:
+            type: string
+          description: Ordered station IDs.
+        active:
+          type: boolean
+          description: Inactive routes cannot be selected for new trips; existing trips and tickets remain valid.
+
+    CreateRouteRequest:
+      type: object
+      additionalProperties: false
+      required: [name, stationIds]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        stationIds:
+          type: array
+          minItems: 2
+          uniqueItems: true
+          items:
+            type: string
+
+    UpdateRouteRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Name and station order are frozen once the route is referenced by a trip. `active` may change and affects future trip selection only.
+      properties:
+        name:
+          type: string
+          minLength: 1
+        stationIds:
+          type: array
+          minItems: 2
+          uniqueItems: true
+          items:
+            type: string
+        active:
+          type: boolean
+
+    Operator:
+      type: object
+      required: [id, userId, companyName, active]
+      properties:
+        id:
+          type: string
+        userId:
+          type: string
+        companyName:
+          type: string
+        active:
+          type: boolean
+
+    PromoteOperatorRequest:
+      type: object
+      additionalProperties: false
+      required: [userId, companyName]
+      properties:
+        userId:
+          type: string
+        companyName:
+          type: string
+          minLength: 1
+
+    UpdateOperatorRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Changing `active` atomically updates the linked user and invalidates active sessions.
+      properties:
+        companyName:
+          type: string
+          minLength: 1
+        active:
+          type: boolean
+
+    UpdateUserRequest:
+      type: object
+      additionalProperties: false
+      required: [active]
+      description: For operator users, changing `active` atomically updates the linked operator profile and invalidates active sessions.
+      properties:
+        active:
+          type: boolean
+
+    Bus:
+      type: object
+      required: [id, operatorId, registrationNumber, label, seatNumbers]
+      properties:
+        id:
+          type: string
+        operatorId:
+          type: string
+        registrationNumber:
+          type: string
+        label:
+          type: string
+        seatNumbers:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+          description: Simple seat labels with no classes, tiers, or decks.
+
+    CreateBusRequest:
+      type: object
+      additionalProperties: false
+      required: [operatorId, registrationNumber, label, seatNumbers]
+      properties:
+        operatorId:
+          type: string
+          description: Admin-selected operator owner; never inferred from a client-supplied role.
+        registrationNumber:
+          type: string
+          minLength: 1
+        label:
+          type: string
+          minLength: 1
+        seatNumbers:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+
+    Currency:
+      type: string
+      enum: [BDT]
+      description: Fixed server-owned currency in responses; never accepted from clients.
+
+    TripStatus:
+      type: string
+      enum: [scheduled, departed, completed]
+      description: Derived server-side from time; never accepted from clients.
+
+    SeatState:
+      type: string
+      enum: [available, held, ticketed]
+
+    Seat:
+      type: object
+      required: [seatNumber, state]
+      properties:
+        seatNumber:
+          type: string
+        state:
+          $ref: '#/components/schemas/SeatState'
+
+    TripSummary:
+      type: object
+      required:
+        - id
+        - routeId
+        - busLabel
+        - originStationId
+        - destinationStationId
+        - departureAt
+        - arrivalAt
+        - pricePerSeatTaka
+        - currency
+        - status
+        - availableSeats
+      properties:
+        id:
+          type: string
+        routeId:
+          type: string
+        busLabel:
+          type: string
+        originStationId:
+          type: string
+        destinationStationId:
+          type: string
+        departureAt:
+          type: string
+          format: date-time
+        arrivalAt:
+          type: string
+          format: date-time
+        pricePerSeatTaka:
+          type: integer
+          minimum: 1
+          description: Whole BDT taka per seat.
+        currency:
+          $ref: '#/components/schemas/Currency'
+        status:
+          $ref: '#/components/schemas/TripStatus'
+        availableSeats:
+          type: integer
+          minimum: 0
+          maximum: 100
+
+    TripDetail:
+      type: object
+      required:
+        - id
+        - operatorId
+        - routeId
+        - busId
+        - busLabel
+        - originStationId
+        - destinationStationId
+        - departureAt
+        - arrivalAt
+        - pricePerSeatTaka
+        - currency
+        - status
+        - seats
+      properties:
+        id:
+          type: string
+        operatorId:
+          type: string
+        routeId:
+          type: string
+        busId:
+          type: string
+        busLabel:
+          type: string
+        originStationId:
+          type: string
+        destinationStationId:
+          type: string
+        departureAt:
+          type: string
+          format: date-time
+        arrivalAt:
+          type: string
+          format: date-time
+        pricePerSeatTaka:
+          type: integer
+          minimum: 1
+          description: Whole BDT taka per seat.
+        currency:
+          $ref: '#/components/schemas/Currency'
+        status:
+          $ref: '#/components/schemas/TripStatus'
+        seats:
+          type: array
+          items:
+            $ref: '#/components/schemas/Seat'
+
+    CreateTripRequest:
+      type: object
+      additionalProperties: false
+      required: [routeId, busId, departureAt, arrivalAt, pricePerSeatTaka]
+      description: No currency or status field is accepted; both are server-owned. Bus and route are fixed at creation.
+      properties:
+        routeId:
+          type: string
+        busId:
+          type: string
+          description: Bus must belong to the authenticated operator.
+        departureAt:
+          type: string
+          format: date-time
+        arrivalAt:
+          type: string
+          format: date-time
+        pricePerSeatTaka:
+          type: integer
+          minimum: 1
+
+    UpdateTripRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Bus, route, currency, and status are intentionally absent and are not client-updatable.
+      properties:
+        departureAt:
+          type: string
+          format: date-time
+        arrivalAt:
+          type: string
+          format: date-time
+        pricePerSeatTaka:
+          type: integer
+          minimum: 1
+
+    BookingStatus:
+      type: string
+      enum: [pending_payment, confirmed, expired, completed]
+      description: Server-owned booking state. `completed` is derived idempotently by lazy reads or the Vercel Cron pass from server-side trip completion; no client input sets booking status.
+
+    PaymentStatus:
+      type: string
+      enum: [unpaid, paid]
+
+    Ticket:
+      type: object
+      description: Exactly one immutable ticket per confirmed booking, for the authenticated account holder and the ticketed seat.
+      required: [id, passengerId, tripId, seatNumber, issuedAt]
+      properties:
+        id:
+          type: string
+        passengerId:
+          type: string
+        tripId:
+          type: string
+        seatNumber:
+          type: string
+        issuedAt:
+          type: string
+          format: date-time
+
+    Booking:
+      type: object
+      required:
+        - reference
+        - passengerId
+        - operatorId
+        - tripId
+        - seatNumber
+        - status
+        - paymentStatus
+        - pricePerSeatTaka
+        - totalAmountTaka
+        - currency
+        - holdExpiresAt
+        - createdAt
+      properties:
+        reference:
+          type: string
+        passengerId:
+          type: string
+          description: Authenticated account holder; no guest or third-party passenger.
+        operatorId:
+          type: string
+        tripId:
+          type: string
+        seatNumber:
+          type: string
+          description: Exactly one seat per booking.
+        status:
+          $ref: '#/components/schemas/BookingStatus'
+        paymentStatus:
+          $ref: '#/components/schemas/PaymentStatus'
+        pricePerSeatTaka:
+          type: integer
+          minimum: 1
+          description: Snapshot of the trip price at booking creation; immutable thereafter.
+        totalAmountTaka:
+          type: integer
+          minimum: 1
+          description: Equals pricePerSeatTaka because a booking has exactly one seat.
+        currency:
+          $ref: '#/components/schemas/Currency'
+        holdExpiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Server-set to booking creation time + 10 minutes; null after confirmation or expiry.
+        ticket:
+          nullable: true
+          description: Present only after successful confirmation; absent/null while pending or expired.
+          allOf:
+            - $ref: '#/components/schemas/Ticket'
+        completedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Server-set when the confirmed booking becomes completed; null otherwise.
+        createdAt:
+          type: string
+          format: date-time
+
+    CreateBookingRequest:
+      type: object
+      additionalProperties: false
+      required: [tripId, seatNumber]
+      description: One booking claims exactly one seat for the authenticated account holder.
+      properties:
+        tripId:
+          type: string
+        seatNumber:
+          type: string
+          minLength: 1
+          description: One simple seat label from the trip's bus.
+
+    CronExpiryResult:
+      type: object
+      required: [scanned, expired, released]
+      properties:
+        scanned:
+          type: integer
+          minimum: 0
+          description: Number of stale held seats examined.
+        expired:
+          type: integer
+          minimum: 0
+          description: Number of pending bookings moved to expired in this run.
+        released:
+          type: integer
+          minimum: 0
+          description: Number of seats returned to available in this run.

@@ -1,0 +1,59 @@
+# PathWay monorepo — root ignore rules.
+# Both applications keep their own client/.gitignore and server/.gitignore.
+# Nothing here ignores the client/ or server/ application directories.
+
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# Next.js / build output
+.next/
+dist/
+out/
+build/
+*.tsbuildinfo
+
+# Tests and coverage
+coverage/
+.nyc_output/
+.playwright/
+test-results/
+
+# Environment files — examples are intentionally trackable
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Vercel
+.vercel/
+
+# Logs and debugging
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Caches
+.cache/
+.turbo/
+.parcel-cache/
+.eslintcache
+__pycache__/
+.pytest_cache/
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
